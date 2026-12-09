@@ -221,70 +221,97 @@ static bool realign_weights_undecimated_multipartition(
 	}
 
 	uint8_t* dec_weights_uquant = scb.weights;
-	bool is_adjusted = false;
 
 	promise(blk.texel_count > 0);
 
-	for (unsigned int texel = 0; texel < blk.texel_count; texel++)
+	vfloat weight_r(error_weight.lane<0>());
+	vfloat weight_g(error_weight.lane<1>());
+	vfloat weight_b(error_weight.lane<2>());
+	vfloat weight_a(error_weight.lane<3>());
+
+	vmask is_adjusted_batch(false);
+
+	// Color, weight, and partition padding allow full SIMD batches for the final texels
+	for (unsigned int texel = 0; texel < blk.texel_count; texel += ASTCENC_SIMD_WIDTH)
 	{
-		int uqw = dec_weights_uquant[texel];
-		uint32_t prev_and_next = qat.prev_next_values[uqw];
+		vint uqw(dec_weights_uquant + texel);
+		vfloat uqw_base = int_to_float(uqw);
 
-		float uqw_base = static_cast<float>(uqw);
-		int uqw_down = static_cast<int>(prev_and_next & 0xFF);
-		int uqw_up = static_cast<int>((prev_and_next >> 8) & 0xFF);
+		// Select each lane's partition endpoints; padding lanes default to partition 0
+		vint partition(pi.partition_of_texel + texel);
 
-		float uqw_diff_down = static_cast<float>(uqw_down - uqw);
-		float uqw_diff_up = static_cast<float>(uqw_up - uqw);
+		vfloat base_r(endpnt0f[0].lane<0>());
+		vfloat base_g(endpnt0f[0].lane<1>());
+		vfloat base_b(endpnt0f[0].lane<2>());
+		vfloat base_a(endpnt0f[0].lane<3>());
+
+		vfloat offset_r(offset[0].lane<0>());
+		vfloat offset_g(offset[0].lane<1>());
+		vfloat offset_b(offset[0].lane<2>());
+		vfloat offset_a(offset[0].lane<3>());
+
+		vfloat error_quadratic(error_quadratics[0]);
+
+		for (unsigned int pa_idx = 1; pa_idx < partition_count; pa_idx++)
+		{
+			vmask is_pa = partition == vint(static_cast<int>(pa_idx));
+
+			base_r = select(base_r, vfloat(endpnt0f[pa_idx].lane<0>()), is_pa);
+			base_g = select(base_g, vfloat(endpnt0f[pa_idx].lane<1>()), is_pa);
+			base_b = select(base_b, vfloat(endpnt0f[pa_idx].lane<2>()), is_pa);
+			base_a = select(base_a, vfloat(endpnt0f[pa_idx].lane<3>()), is_pa);
+
+			offset_r = select(offset_r, vfloat(offset[pa_idx].lane<0>()), is_pa);
+			offset_g = select(offset_g, vfloat(offset[pa_idx].lane<1>()), is_pa);
+			offset_b = select(offset_b, vfloat(offset[pa_idx].lane<2>()), is_pa);
+			offset_a = select(offset_a, vfloat(offset[pa_idx].lane<3>()), is_pa);
+
+			error_quadratic = select(error_quadratic, vfloat(error_quadratics[pa_idx]), is_pa);
+		}
 
 		// Squared error is quadratic in the weight adjustment d:
 		//   E(d) - E(0) = 2 * d * A + d * d * B
 
-		// Interpolate the colors to create the diffs
-		unsigned int partition = pi.partition_of_texel[texel];
-		vfloat4 color_offset = offset[partition];
-		vfloat4 color_base   = endpnt0f[partition];
+		// Current color residual before applying either candidate weight adjustment, times the
+		// color change caused by a unit weight change; pair channels to match the dot product
+		vfloat residual_r = (base_r + offset_r * uqw_base) - loada(blk.data_r + texel);
+		vfloat linear_rb = (residual_r * offset_r) * weight_r;
+		vfloat residual_b = (base_b + offset_b * uqw_base) - loada(blk.data_b + texel);
+		linear_rb = linear_rb + (residual_b * offset_b) * weight_b;
 
-		vfloat4 color = color_base + color_offset * uqw_base;
-		vfloat4 orig_color = blk.texel(texel);
+		vfloat residual_g = (base_g + offset_g * uqw_base) - loada(blk.data_g + texel);
+		vfloat linear_ga = (residual_g * offset_g) * weight_g;
+		vfloat residual_a = (base_a + offset_a * uqw_base) - loada(blk.data_a + texel);
+		linear_ga = linear_ga + (residual_a * offset_a) * weight_a;
+		vfloat error_linear = linear_rb + linear_ga;
 
-		// Current color residual before applying either candidate weight adjustment
-		vfloat4 color_diff = color - orig_color;
-
-		// Color change caused by a unit change to this grid weight
-		vfloat4 color_delta = color_offset;
-
-		// Compute coefficients and apply the channel weights
-		float error_linear = dot_s(color_diff * color_delta, error_weight);
-		float error_quadratic = error_quadratics[partition];
+		vint prev_and_next = gatheri(qat.prev_next_values, uqw);
+		vint uqw_down = prev_and_next & vint(0xFF);
+		vint uqw_up = lsr<8>(prev_and_next);
+		vfloat diff_down = int_to_float(uqw_down - uqw);
+		vfloat diff_up = int_to_float(uqw_up - uqw);
 
 		// Evaluate the polynomial for each candidate
 		// Current weight has d = 0 and therefore an error delta of zero
-		float error_linear2 = error_linear + error_linear;
-		float error_down = uqw_diff_down * (error_linear2 + uqw_diff_down * error_quadratic);
-		float error_up = uqw_diff_up * (error_linear2 + uqw_diff_up * error_quadratic);
+		vfloat error_linear2 = error_linear + error_linear;
+		vfloat error_down = diff_down * (error_linear2 + diff_down * error_quadratic);
+		vfloat error_up = diff_up * (error_linear2 + diff_up * error_quadratic);
 
-		// Clamped table neighbors give zero error deltas at the weight bounds so uqw_new will
-		// not actually change in this scenario; ifs usually compile into conditional moves.
-		int uqw_new = uqw;
-		if (error_down < 0.0f)
-		{
-			uqw_new = uqw_down;
-		}
+		// Preserve the scalar branch precedence when the selection masks overlap
+		vmask is_down = error_down < vfloat::zero();
+		vmask is_up = (error_up < vfloat::zero()) & (error_up < error_down);
 
-		if ((error_up < 0.0f) && (error_up < error_down))
-		{
-			uqw_new = uqw_up;
-		}
+		vint result = select(uqw, uqw_down, is_down);
+		result = select(result, uqw_up, is_up);
 
-		if (uqw != uqw_new)
-		{
-			dec_weights_uquant[texel] = static_cast<uint8_t>(uqw_new);
-			is_adjusted = true;
-		}
+		pack_and_store_low_bytes(result, dec_weights_uquant + texel);
+
+		// Padding changes must not trigger another refinement iteration
+		vmask is_active = (vint(texel) + vint::lane_id()) < vint(blk.texel_count);
+		is_adjusted_batch = is_adjusted_batch | ((is_up | is_down) & is_active);
 	}
 
-	return is_adjusted;
+	return any(is_adjusted_batch);
 }
 
 /**
