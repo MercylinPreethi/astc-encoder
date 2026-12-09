@@ -443,31 +443,58 @@ static bool realign_weights_decimated(
 			// Interpolate the colors to create the diffs
 			unsigned int texels_to_evaluate = di.weight_texel_count[we_idx];
 			promise(texels_to_evaluate > 0);
-			for (unsigned int te_idx = 0; te_idx < texels_to_evaluate; te_idx++)
+			if (partition_count == 1)
 			{
-				unsigned int texel = di.weight_texels_tr[te_idx][we_idx];
+				// Every texel uses partition 0, so keep its endpoints in registers
+				vfloat4 color_offset = offset[0];
+				vfloat4 color_base   = endpnt0f[0];
 
-				float tw_base = static_cast<float>(di.weights_texel_contribs_tr[te_idx][we_idx]);
-
-				float weight_base = infilled_weights[texel];
-
-				unsigned int partition = pi.partition_of_texel[texel];
-				vfloat4 color_offset = offset[partition];
-				vfloat4 color_base   = endpnt0f[partition];
-
-				vfloat4 color = color_base + color_offset * weight_base;
-				vfloat4 orig_color = blk.texel(texel);
-
-				// Current color residual before applying either candidate weight adjustment
-				vfloat4 color_diff = color - orig_color;
-
-				// Color change caused by a unit change to this grid weight
-				vfloat4 color_delta = color_offset * tw_base;
-
-				// Accumulate coefficients
-				error_linearv += color_diff * color_delta;
-				if (partition_count > 1)
+				for (unsigned int te_idx = 0; te_idx < texels_to_evaluate; te_idx++)
 				{
+					unsigned int texel = di.weight_texels_tr[te_idx][we_idx];
+
+					float tw_base = static_cast<float>(di.weights_texel_contribs_tr[te_idx][we_idx]);
+
+					float weight_base = infilled_weights[texel];
+
+					vfloat4 color = color_base + color_offset * weight_base;
+					vfloat4 orig_color = blk.texel(texel);
+
+					// Current color residual before applying either candidate weight adjustment
+					vfloat4 color_diff = color - orig_color;
+
+					// Color change caused by a unit change to this grid weight
+					vfloat4 color_delta = color_offset * tw_base;
+
+					// Accumulate the linear coefficient; the quadratic one is precomputed
+					error_linearv += color_diff * color_delta;
+				}
+			}
+			else
+			{
+				for (unsigned int te_idx = 0; te_idx < texels_to_evaluate; te_idx++)
+				{
+					unsigned int texel = di.weight_texels_tr[te_idx][we_idx];
+
+					float tw_base = static_cast<float>(di.weights_texel_contribs_tr[te_idx][we_idx]);
+
+					float weight_base = infilled_weights[texel];
+
+					unsigned int partition = pi.partition_of_texel[texel];
+					vfloat4 color_offset = offset[partition];
+					vfloat4 color_base   = endpnt0f[partition];
+
+					vfloat4 color = color_base + color_offset * weight_base;
+					vfloat4 orig_color = blk.texel(texel);
+
+					// Current color residual before applying either candidate weight adjustment
+					vfloat4 color_diff = color - orig_color;
+
+					// Color change caused by a unit change to this grid weight
+					vfloat4 color_delta = color_offset * tw_base;
+
+					// Accumulate coefficients
+					error_linearv += color_diff * color_delta;
 					error_quadraticv += color_delta * color_delta;
 				}
 			}
