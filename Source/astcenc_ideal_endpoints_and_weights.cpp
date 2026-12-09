@@ -57,6 +57,30 @@ static ASTCENC_SIMD_INLINE vint bilinear_infill_int(
 }
 
 /**
+ * @brief Select a per-partition value for each texel in a SIMD batch.
+ *
+ * @param partition         The partition index of each texel.
+ * @param partition_count   The number of partitions in the block.
+ * @param values            The per-partition values.
+ *
+ * @return The value of each texel's partition; out-of-range indices use partition 0.
+ */
+static ASTCENC_SIMD_INLINE vfloat select_partition_value(
+	vint partition,
+	unsigned int partition_count,
+	const float values[BLOCK_MAX_PARTITIONS]
+) {
+	vfloat result(values[0]);
+	for (unsigned int i = 1; i < partition_count; i++)
+	{
+		vmask is_partition = partition == vint(static_cast<int>(i));
+		result = select(result, vfloat(values[i]), is_partition);
+	}
+
+	return result;
+}
+
+/**
  * @brief Compute the ideal endpoints and weights for 1 color component.
  *
  * @param      blk         The image block color data to compress.
@@ -374,6 +398,14 @@ static void compute_ideal_colors_and_weights_3_comp(
 	bool is_constant_wes { true };
 	float partition0_error_scale { 0.0f };
 
+	line3 lines[BLOCK_MAX_PARTITIONS];
+	float error_weights[BLOCK_MAX_PARTITIONS];
+
+	float line_a_r[BLOCK_MAX_PARTITIONS], line_a_g[BLOCK_MAX_PARTITIONS], line_a_b[BLOCK_MAX_PARTITIONS];
+	float line_b_r[BLOCK_MAX_PARTITIONS], line_b_g[BLOCK_MAX_PARTITIONS], line_b_b[BLOCK_MAX_PARTITIONS];
+	float proj_r[BLOCK_MAX_PARTITIONS], proj_g[BLOCK_MAX_PARTITIONS], proj_b[BLOCK_MAX_PARTITIONS];
+	float proj_a[BLOCK_MAX_PARTITIONS];
+
 	for (unsigned int i = 0; i < partition_count; i++)
 	{
 		vfloat4 dir = pms[i].dir;
@@ -387,6 +419,56 @@ static void compute_ideal_colors_and_weights_3_comp(
 
 		// Fit weights in the channel error metric while preserving the endpoint range
 		vfloat4 proj_dir = line.b * color_weight / error_weight;
+
+		lines[i] = line;
+		error_weights[i] = error_weight;
+
+		line_a_r[i] = line.a.lane<0>();
+		line_a_g[i] = line.a.lane<1>();
+		line_a_b[i] = line.a.lane<2>();
+
+		line_b_r[i] = line.b.lane<0>();
+		line_b_g[i] = line.b.lane<1>();
+		line_b_b[i] = line.b.lane<2>();
+
+		proj_r[i] = proj_dir.lane<0>();
+		proj_g[i] = proj_dir.lane<1>();
+		proj_b[i] = proj_dir.lane<2>();
+
+		// The point has a zero fourth lane, so its dot product term is constant
+		proj_a[i] = (0.0f - line.a.lane<3>()) * proj_dir.lane<3>();
+	}
+
+	// Project texels onto their partition line, pairing terms to match the dot product order
+	ASTCENC_ALIGNAS float params[BLOCK_MAX_TEXELS];
+	for (unsigned int i = 0; i < texel_count; i += ASTCENC_SIMD_WIDTH)
+	{
+		vint partition(pi.partition_of_texel + i);
+
+		vfloat diff_r = loada(data_vr + i) - select_partition_value(partition, partition_count, line_a_r);
+		vfloat diff_g = loada(data_vg + i) - select_partition_value(partition, partition_count, line_a_g);
+		vfloat diff_b = loada(data_vb + i) - select_partition_value(partition, partition_count, line_a_b);
+
+		vfloat param_r = diff_r * select_partition_value(partition, partition_count, line_b_r);
+		vfloat param_g = diff_g * select_partition_value(partition, partition_count, line_b_g);
+		vfloat param_b = diff_b * select_partition_value(partition, partition_count, line_b_b);
+		storea((param_r + param_g) + param_b, params + i);
+
+		vfloat weight_r = diff_r * select_partition_value(partition, partition_count, proj_r);
+		vfloat weight_g = diff_g * select_partition_value(partition, partition_count, proj_g);
+		vfloat weight_b = diff_b * select_partition_value(partition, partition_count, proj_b);
+		vfloat weight_a = select_partition_value(partition, partition_count, proj_a);
+		storea((weight_r + weight_b) + (weight_g + weight_a), ei.weights + i);
+	}
+
+	float lowparams[BLOCK_MAX_PARTITIONS];
+	float scales[BLOCK_MAX_PARTITIONS];
+	float error_scales[BLOCK_MAX_PARTITIONS];
+
+	for (unsigned int i = 0; i < partition_count; i++)
+	{
+		line3 line = lines[i];
+		float error_weight = error_weights[i];
 		float lowparam { 1e10f };
 		float highparam { -1e10f };
 
@@ -394,9 +476,7 @@ static void compute_ideal_colors_and_weights_3_comp(
 		for (unsigned int j = 0; j < partition_texel_count; j++)
 		{
 			unsigned int tix = pi.texels_of_partition[i][j];
-			vfloat4 point = vfloat3(data_vr[tix], data_vg[tix], data_vb[tix]);
-			float param = dot3_s(point - line.a, line.b);
-			ei.weights[tix] = dot_s(point - line.a, proj_dir);
+			float param = params[tix];
 
 			lowparam = astc::min(param, lowparam);
 			highparam = astc::max(param, highparam);
@@ -423,16 +503,10 @@ static void compute_ideal_colors_and_weights_3_comp(
 			is_constant_wes = is_constant_wes && (error_scale == partition0_error_scale);
 		}
 
-		for (unsigned int j = 0; j < partition_texel_count; j++)
-		{
-			unsigned int tix = pi.texels_of_partition[i][j];
-			float idx = (ei.weights[tix] - lowparam) * scale;
-			idx = astc::clamp1f(idx);
-
-			ei.weights[tix] = idx;
-			ei.weight_error_scale[tix] = error_scale;
-			assert(!astc::isnan(ei.weight_error_scale[tix]));
-		}
+		lowparams[i] = lowparam;
+		scales[i] = scale;
+		error_scales[i] = error_scale;
+		assert(!astc::isnan(error_scale));
 
 		vfloat4 ep0 = line.a + line.b * lowparam;
 		vfloat4 ep1 = line.a + line.b * highparam;
@@ -460,6 +534,20 @@ static void compute_ideal_colors_and_weights_3_comp(
 				ei.ep.endpt1[i] = vfloat4(ep1.lane<0>(), ep1.lane<1>(), ep1.lane<2>(), bmax.lane<3>());
 				break;
 		}
+	}
+
+	// Normalize the weights to each partition's endpoint range
+	for (unsigned int i = 0; i < texel_count; i += ASTCENC_SIMD_WIDTH)
+	{
+		vint partition(pi.partition_of_texel + i);
+		vfloat lowparam = select_partition_value(partition, partition_count, lowparams);
+		vfloat scale = select_partition_value(partition, partition_count, scales);
+
+		vfloat idx = clampzo((loada(ei.weights + i) - lowparam) * scale);
+		storea(idx, ei.weights + i);
+
+		vfloat error_scale = select_partition_value(partition, partition_count, error_scales);
+		storea(error_scale, ei.weight_error_scale + i);
 	}
 
 	// Zero initialize any SIMD over-fetch
@@ -500,6 +588,16 @@ static void compute_ideal_colors_and_weights_4_comp(
 	bool is_constant_wes { true };
 	float partition0_error_scale { 0.0f };
 
+	line4 lines[BLOCK_MAX_PARTITIONS];
+	float error_weights[BLOCK_MAX_PARTITIONS];
+
+	float line_a_r[BLOCK_MAX_PARTITIONS], line_a_g[BLOCK_MAX_PARTITIONS];
+	float line_a_b[BLOCK_MAX_PARTITIONS], line_a_a[BLOCK_MAX_PARTITIONS];
+	float line_b_r[BLOCK_MAX_PARTITIONS], line_b_g[BLOCK_MAX_PARTITIONS];
+	float line_b_b[BLOCK_MAX_PARTITIONS], line_b_a[BLOCK_MAX_PARTITIONS];
+	float proj_r[BLOCK_MAX_PARTITIONS], proj_g[BLOCK_MAX_PARTITIONS];
+	float proj_b[BLOCK_MAX_PARTITIONS], proj_a[BLOCK_MAX_PARTITIONS];
+
 	for (unsigned int i = 0; i < partition_count; i++)
 	{
 		vfloat4 dir = pms[i].dir;
@@ -513,6 +611,58 @@ static void compute_ideal_colors_and_weights_4_comp(
 
 		// Fit weights in the channel error metric while preserving the endpoint range
 		vfloat4 proj_dir = line.b * blk.channel_weight / error_weight;
+
+		lines[i] = line;
+		error_weights[i] = error_weight;
+
+		line_a_r[i] = line.a.lane<0>();
+		line_a_g[i] = line.a.lane<1>();
+		line_a_b[i] = line.a.lane<2>();
+		line_a_a[i] = line.a.lane<3>();
+
+		line_b_r[i] = line.b.lane<0>();
+		line_b_g[i] = line.b.lane<1>();
+		line_b_b[i] = line.b.lane<2>();
+		line_b_a[i] = line.b.lane<3>();
+
+		proj_r[i] = proj_dir.lane<0>();
+		proj_g[i] = proj_dir.lane<1>();
+		proj_b[i] = proj_dir.lane<2>();
+		proj_a[i] = proj_dir.lane<3>();
+	}
+
+	// Project texels onto their partition line, pairing terms to match the dot product order
+	ASTCENC_ALIGNAS float params[BLOCK_MAX_TEXELS];
+	for (unsigned int i = 0; i < texel_count; i += ASTCENC_SIMD_WIDTH)
+	{
+		vint partition(pi.partition_of_texel + i);
+
+		vfloat diff_r = loada(blk.data_r + i) - select_partition_value(partition, partition_count, line_a_r);
+		vfloat diff_g = loada(blk.data_g + i) - select_partition_value(partition, partition_count, line_a_g);
+		vfloat diff_b = loada(blk.data_b + i) - select_partition_value(partition, partition_count, line_a_b);
+		vfloat diff_a = loada(blk.data_a + i) - select_partition_value(partition, partition_count, line_a_a);
+
+		vfloat param_r = diff_r * select_partition_value(partition, partition_count, line_b_r);
+		vfloat param_g = diff_g * select_partition_value(partition, partition_count, line_b_g);
+		vfloat param_b = diff_b * select_partition_value(partition, partition_count, line_b_b);
+		vfloat param_a = diff_a * select_partition_value(partition, partition_count, line_b_a);
+		storea((param_r + param_b) + (param_g + param_a), params + i);
+
+		vfloat weight_r = diff_r * select_partition_value(partition, partition_count, proj_r);
+		vfloat weight_g = diff_g * select_partition_value(partition, partition_count, proj_g);
+		vfloat weight_b = diff_b * select_partition_value(partition, partition_count, proj_b);
+		vfloat weight_a = diff_a * select_partition_value(partition, partition_count, proj_a);
+		storea((weight_r + weight_b) + (weight_g + weight_a), ei.weights + i);
+	}
+
+	float lowparams[BLOCK_MAX_PARTITIONS];
+	float scales[BLOCK_MAX_PARTITIONS];
+	float error_scales[BLOCK_MAX_PARTITIONS];
+
+	for (unsigned int i = 0; i < partition_count; i++)
+	{
+		line4 line = lines[i];
+		float error_weight = error_weights[i];
 		float lowparam { 1e10f };
 		float highparam { -1e10f };
 
@@ -520,9 +670,7 @@ static void compute_ideal_colors_and_weights_4_comp(
 		for (unsigned int j = 0; j < partition_texel_count; j++)
 		{
 			unsigned int tix = pi.texels_of_partition[i][j];
-			vfloat4 point = blk.texel(tix);
-			float param = dot_s(point - line.a, line.b);
-			ei.weights[tix] = dot_s(point - line.a, proj_dir);
+			float param = params[tix];
 
 			lowparam = astc::min(param, lowparam);
 			highparam = astc::max(param, highparam);
@@ -552,16 +700,24 @@ static void compute_ideal_colors_and_weights_4_comp(
 		ei.ep.endpt0[i] = line.a + line.b * lowparam;
 		ei.ep.endpt1[i] = line.a + line.b * highparam;
 
-		for (unsigned int j = 0; j < partition_texel_count; j++)
-		{
-			unsigned int tix = pi.texels_of_partition[i][j];
-			float idx = (ei.weights[tix] - lowparam) * scale;
-			idx = astc::clamp1f(idx);
+		lowparams[i] = lowparam;
+		scales[i] = scale;
+		error_scales[i] = error_scale;
+		assert(!astc::isnan(error_scale));
+	}
 
-			ei.weights[tix] = idx;
-			ei.weight_error_scale[tix] = error_scale;
-			assert(!astc::isnan(ei.weight_error_scale[tix]));
-		}
+	// Normalize the weights to each partition's endpoint range
+	for (unsigned int i = 0; i < texel_count; i += ASTCENC_SIMD_WIDTH)
+	{
+		vint partition(pi.partition_of_texel + i);
+		vfloat lowparam = select_partition_value(partition, partition_count, lowparams);
+		vfloat scale = select_partition_value(partition, partition_count, scales);
+
+		vfloat idx = clampzo((loada(ei.weights + i) - lowparam) * scale);
+		storea(idx, ei.weights + i);
+
+		vfloat error_scale = select_partition_value(partition, partition_count, error_scales);
+		storea(error_scale, ei.weight_error_scale + i);
 	}
 
 	// Zero initialize any SIMD over-fetch
