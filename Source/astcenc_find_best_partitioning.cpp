@@ -52,6 +52,34 @@
 #include "astcenc_internal.h"
 
 /**
+ * @brief Compute the weighted squared distance of a SIMD batch of texels to a cluster center.
+ *
+ * @param blk            The image block color data to compress.
+ * @param i              The index of the first texel in the batch.
+ * @param center_color   The cluster center color.
+ *
+ * @return The per-texel distances, with the same rounding as @c dot_s().
+ */
+static ASTCENC_SIMD_INLINE vfloat kmeans_distance(
+	const image_block& blk,
+	unsigned int i,
+	vfloat4 center_color
+) {
+	vfloat diff_r = loada(blk.data_r + i) - vfloat(center_color.lane<0>());
+	vfloat diff_g = loada(blk.data_g + i) - vfloat(center_color.lane<1>());
+	vfloat diff_b = loada(blk.data_b + i) - vfloat(center_color.lane<2>());
+	vfloat diff_a = loada(blk.data_a + i) - vfloat(center_color.lane<3>());
+
+	vfloat distance_r = diff_r * diff_r * vfloat(blk.channel_weight.lane<0>());
+	vfloat distance_g = diff_g * diff_g * vfloat(blk.channel_weight.lane<1>());
+	vfloat distance_b = diff_b * diff_b * vfloat(blk.channel_weight.lane<2>());
+	vfloat distance_a = diff_a * diff_a * vfloat(blk.channel_weight.lane<3>());
+
+	// Match the dot product reduction order
+	return (distance_r + distance_b) + (distance_g + distance_a);
+}
+
+/**
  * @brief Pick some initial kmeans cluster centers.
  *
  * @param      blk               The image block color data to compress.
@@ -69,7 +97,7 @@ static void kmeans_init(
 	promise(partition_count > 0);
 
 	unsigned int clusters_selected = 0;
-	float distances[BLOCK_MAX_TEXELS];
+	ASTCENC_ALIGNAS float distances[BLOCK_MAX_TEXELS];
 
 	// Pick a random sample as first cluster center; 145897 from random.org
 	unsigned int sample = 145897 % texel_count;
@@ -77,15 +105,17 @@ static void kmeans_init(
 	cluster_centers[clusters_selected] = center_color;
 	clusters_selected++;
 
-	// Compute the distance to the first cluster center
+	// Compute the distance to the first cluster center; the final batch may write padding
+	for (unsigned int i = 0; i < texel_count; i += ASTCENC_SIMD_WIDTH)
+	{
+		storea(kmeans_distance(blk, i, center_color), distances + i);
+	}
+
+	// Sum in texel order to keep the scalar rounding
 	float distance_sum = 0.0f;
 	for (unsigned int i = 0; i < texel_count; i++)
 	{
-		vfloat4 color = blk.texel(i);
-		vfloat4 diff = color - center_color;
-		float distance = dot_s(diff * diff, blk.channel_weight);
-		distance_sum += distance;
-		distances[i] = distance;
+		distance_sum += distances[i];
 	}
 
 	// More numbers from random.org for weighted-random center selection
@@ -123,15 +153,16 @@ static void kmeans_init(
 		}
 
 		// Compute the distance to the new cluster center, keep the min dist
+		for (unsigned int i = 0; i < texel_count; i += ASTCENC_SIMD_WIDTH)
+		{
+			vfloat distance = kmeans_distance(blk, i, center_color);
+			storea(min(distance, loada(distances + i)), distances + i);
+		}
+
 		distance_sum = 0.0f;
 		for (unsigned int i = 0; i < texel_count; i++)
 		{
-			vfloat4 color = blk.texel(i);
-			vfloat4 diff = color - center_color;
-			float distance = dot_s(diff * diff, blk.channel_weight);
-			distance = astc::min(distance, distances[i]);
-			distance_sum += distance;
-			distances[i] = distance;
+			distance_sum += distances[i];
 		}
 	}
 }
